@@ -304,3 +304,26 @@ func TestDeleteRefusesAVolumeWhoseFinalLeaseIsKept(t *testing.T) {
 		t.Fatalf("Delete after the UnMount left the image: %v", statErr)
 	}
 }
+
+func TestDeleteDropsALeaseNoKernelMountBacks(t *testing.T) {
+	// a plugin disable drops the propagated mount with no UnMount: the lease stays, the kernel mount
+	// does not, and Delete used to refuse the volume as in use for good (DAH-7390)
+	state := newInterruptedAttach(t, "container-one")
+
+	if err := state.manager.Delete(context.New(), interruptedVolumeName); err != nil {
+		t.Fatalf("Delete of a volume with only a stale lease failed: %v", err)
+	}
+
+	if _, err := os.Stat(state.dataFile); !os.IsNotExist(err) {
+		t.Fatalf("Delete left the image: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(state.manager.stateDir, interruptedVolumeName)); !os.IsNotExist(err) {
+		t.Fatalf("Delete left the stale lease: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(state.manager.mountDir, interruptedVolumeName)); !os.IsNotExist(err) {
+		t.Fatalf("Delete left the empty mount-point dir: %v", err)
+	}
+	if state.loopAttached(t) {
+		t.Fatal("Delete left the loop device attached")
+	}
+}
