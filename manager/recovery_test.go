@@ -15,11 +15,14 @@ const interruptedVolumeName = "interrupted-test"
 // interruptedAttach is the state a plugin killed between `losetup --find --show` and `mount`
 // leaves: the lease, an empty mount-point dir, and /dev/loop7 attached to the data file with no
 // kernel mount. The fake losetup lists the device until the fake loop handle detaches it; the fake
-// findmnt knows no mounts.
+// findmnt knows no mounts. The kernel holds /dev/loop7 for a mount while the "mounted" marker
+// exists (unless "foreign" says the mount is another device's), or while "other-namespace" exists:
+// a mount of it that only another mount namespace has.
 type interruptedAttach struct {
 	manager   Manager
 	dataFile  string
 	detachErr error
+	claimErr  error
 	detaches  int
 }
 
@@ -53,13 +56,17 @@ func newInterruptedAttach(t *testing.T, lease string) *interruptedAttach {
 	if err != nil {
 		t.Fatal(err)
 	}
+	exists := func(name string) bool { _, err := os.Stat(filepath.Join(root, name)); return err == nil }
 	openLoopDevice = func(string) (loopDevice, error) {
 		if state.detachErr != nil {
 			return nil, state.detachErr
 		}
-		state.detaches++
-		_ = os.Remove(attached)
-		return fakeLoopDevice{backing: backing, detached: new(bool), closed: new(bool)}, nil
+		claimed := (exists("mounted") && !exists("foreign")) || exists("other-namespace")
+		return fakeLoopDevice{backing: backing, claimed: claimed, claimErr: state.claimErr,
+			detached: new(bool), closed: new(bool), onDetach: func() {
+				state.detaches++
+				_ = os.Remove(attached)
+			}}, nil
 	}
 	t.Cleanup(func() { openLoopDevice = openLoopDeviceIoctl })
 	return state
@@ -325,5 +332,57 @@ func TestDeleteDropsALeaseNoKernelMountBacks(t *testing.T) {
 	}
 	if state.loopAttached(t) {
 		t.Fatal("Delete left the loop device attached")
+	}
+}
+
+func TestDeleteKeepsAVolumeMountedOnlyInAnotherMountNamespace(t *testing.T) {
+	// a bind of the volume in another mount namespace: nothing at the mount point in the plugin's
+	// own mount table, but the kernel still holds the loop device for that mount
+	state := newInterruptedAttach(t, "container-one")
+	marker := filepath.Join(filepath.Dir(state.manager.dataDir), "other-namespace")
+	if err := os.WriteFile(marker, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	err := state.manager.Delete(context.New(), interruptedVolumeName)
+
+	if err == nil || !strings.Contains(err.Error(), "still in use") {
+		t.Fatalf("Delete of a volume mounted in another namespace returned %v", err)
+	}
+	if _, statErr := os.Stat(state.dataFile); statErr != nil {
+		t.Fatalf("Delete removed the image of a mounted volume: %v", statErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(state.manager.stateDir, interruptedVolumeName, "container-one")); statErr != nil {
+		t.Fatalf("Delete dropped the lease of a mounted volume: %v", statErr)
+	}
+	if !state.loopAttached(t) {
+		t.Fatal("Delete detached the loop device of a mounted volume")
+	}
+
+	// once that mount is gone, the stale lease goes like any other
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.manager.Delete(context.New(), interruptedVolumeName); err != nil {
+		t.Fatalf("Delete after the other mount went failed: %v", err)
+	}
+	if _, statErr := os.Stat(state.dataFile); !os.IsNotExist(statErr) {
+		t.Fatalf("Delete left the image: %v", statErr)
+	}
+}
+
+func TestDeleteKeepsTheVolumeWhenTheMountClaimCannotBeRead(t *testing.T) {
+	// fail closed: a device whose mount state cannot be read is treated as mounted
+	state := newInterruptedAttach(t, "container-one")
+	state.claimErr = errors.New("cannot open /dev/loop7 exclusively")
+
+	if err := state.manager.Delete(context.New(), interruptedVolumeName); err == nil {
+		t.Fatal("Delete succeeded although it could not tell whether the loop device is mounted")
+	}
+	if _, statErr := os.Stat(state.dataFile); statErr != nil {
+		t.Fatalf("Delete removed the image: %v", statErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(state.manager.stateDir, interruptedVolumeName, "container-one")); statErr != nil {
+		t.Fatalf("Delete dropped the lease: %v", statErr)
 	}
 }

@@ -739,7 +739,7 @@ func (m Manager) Mount(ctx *context.Context, name string, lease string) (result 
 			ctx.
 				Level(context.Trace).
 				Message("detaching loop devices of the data file that back no mount")
-			if strayErr := detachStrayLoops(ctx.Derived(), volume.DataFilePath); strayErr != nil {
+			if _, strayErr := detachStrayLoops(ctx.Derived(), volume.DataFilePath); strayErr != nil {
 				ctx.
 					Level(context.Warning).
 					Field("error", strayErr).
@@ -976,7 +976,7 @@ func (m Manager) UnMount(ctx *context.Context, name string, lease string) (err e
 				ctx.
 					Level(context.Trace).
 					Message("no kernel mount: detaching loop devices of the data file that back no mount")
-				err = detachStrayLoops(ctx.Derived(), volume.DataFilePath)
+				_, err = detachStrayLoops(ctx.Derived(), volume.DataFilePath)
 				if err != nil {
 					err = errors.Wrapf(err, "cannot detach the loop devices of '%s'", volume.DataFilePath)
 					return
@@ -1033,7 +1033,7 @@ func (m Manager) UnMount(ctx *context.Context, name string, lease string) (err e
 			ctx.
 				Level(context.Trace).
 				Message("detaching loop devices of the data file that back no mount")
-			if strayErr := detachStrayLoops(ctx.Derived(), volume.DataFilePath); strayErr != nil {
+			if _, strayErr := detachStrayLoops(ctx.Derived(), volume.DataFilePath); strayErr != nil {
 				ctx.
 					Level(context.Warning).
 					Field("error", strayErr).
@@ -1109,6 +1109,24 @@ func (m Manager) Delete(ctx *context.Context, name string) (err error) {
 			err = errors.Wrap(err, "cannot get volume mount status")
 			return
 		}
+		// the kernel decides, not findmnt here: a bind of the volume in another mount namespace
+		// keeps its loop device mounted with nothing to see in the plugin's own mount table, and a
+		// loop that backs no mount is what a killed plugin left (an unlinked data file keeps it
+		// alive, and no later call could find it by this path). Any doubt keeps the volume.
+		ctx.
+			Level(context.Trace).
+			Message("detaching loop devices of the data file that back no mount")
+		var inUse bool
+		inUse, err = detachStrayLoops(ctx.Derived(), volume.DataFilePath)
+		if err != nil {
+			err = errors.Wrapf(err, "cannot detach the loop devices of '%s'", volume.DataFilePath)
+			return
+		}
+		if inUse {
+			err = errors.Errorf("volume '%s' still in use", name)
+			return
+		}
+
 		if hasLease {
 			// the kernel decides, not the lease: a plugin disable drops the propagated mount with no
 			// UnMount and Docker never retries an UnMount it gave up on, so a lease can outlive its mount
@@ -1138,19 +1156,6 @@ func (m Manager) Delete(ctx *context.Context, name string) (err error) {
 			if err != nil {
 				return
 			}
-		}
-	}
-
-	// detach what a killed plugin left attached: an unlinked data file keeps its loop device alive,
-	// and no later call could find it by this path, so the image stays for Docker's retry
-	{
-		ctx.
-			Level(context.Trace).
-			Message("detaching loop devices of the data file that back no mount")
-		err = detachStrayLoops(ctx.Derived(), volume.DataFilePath)
-		if err != nil {
-			err = errors.Wrapf(err, "cannot detach the loop devices of '%s'", volume.DataFilePath)
-			return
 		}
 	}
 

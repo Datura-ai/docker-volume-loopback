@@ -58,6 +58,20 @@ func (d ioctlLoopDevice) BackingFile() (fileIdentity, error) {
 	return fileIdentity{Device: info.Device, Inode: info.Inode}, nil
 }
 
+func (d ioctlLoopDevice) Claimed() (bool, error) {
+	// a mounted filesystem holds its block device exclusively, kernel-wide: an O_EXCL open fails
+	// with EBUSY whichever mount namespace the mount lives in, which /proc and findmnt cannot see
+	// for a namespace with no process left in it
+	file, err := os.OpenFile(d.file.Name(), os.O_RDONLY|syscall.O_EXCL, 0)
+	if err == nil {
+		return false, file.Close()
+	}
+	if pathErr, ok := err.(*os.PathError); ok && pathErr.Err == syscall.EBUSY {
+		return true, nil
+	}
+	return false, err
+}
+
 func (d ioctlLoopDevice) Detach() error {
 	// on a device still open elsewhere the kernel only marks it autoclear, as `losetup -d` does
 	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, d.file.Fd(), loopClrFd, 0); errno != 0 {
