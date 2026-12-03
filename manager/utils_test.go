@@ -111,18 +111,29 @@ func TestMountBelongsToDataFileReadsTheSourceFromStdoutOnly(t *testing.T) {
 }
 
 // fakeLoopDevice stands in for an open /dev/loopN: what LOOP_GET_STATUS64 would answer, and
-// whether LOOP_CLR_FD was issued on the same handle before it was closed
+// whether the kernel holds it for a mount, and whether LOOP_CLR_FD was issued on the same handle
+// before it was closed
 type fakeLoopDevice struct {
 	backing   fileIdentity
 	statusErr error
+	claimed   bool
+	claimErr  error
 	detachErr error
 	detached  *bool
 	closed    *bool
+	onDetach  func()
 }
 
 func (d fakeLoopDevice) BackingFile() (fileIdentity, error) { return d.backing, d.statusErr }
-func (d fakeLoopDevice) Detach() error                      { *d.detached = true; return d.detachErr }
+func (d fakeLoopDevice) Claimed() (bool, error)             { return d.claimed, d.claimErr }
 func (d fakeLoopDevice) Close() error                       { *d.closed = true; return nil }
+func (d fakeLoopDevice) Detach() error {
+	*d.detached = true
+	if d.onDetach != nil {
+		d.onDetach()
+	}
+	return d.detachErr
+}
 
 func TestDetachLoopIfBackedByDetachesOnlyTheVerifiedBackingFile(t *testing.T) {
 	ours := fileIdentity{Device: 2049, Inode: 301}
@@ -131,9 +142,14 @@ func TestDetachLoopIfBackedByDetachesOnlyTheVerifiedBackingFile(t *testing.T) {
 		device       fakeLoopDevice
 		openErr      error
 		wantDetached bool
+		wantMounted  bool
 		wantError    bool
 	}{
 		{name: "ours", device: fakeLoopDevice{backing: ours}, wantDetached: true},
+		// mounted here or in another mount namespace: the kernel holds it, so it stays
+		{name: "ours and mounted", device: fakeLoopDevice{backing: ours, claimed: true}, wantMounted: true},
+		{name: "mount state unreadable", device: fakeLoopDevice{backing: ours, claimErr: errors.New("open failed")}, wantError: true},
+		{name: "another image's and mounted", device: fakeLoopDevice{backing: fileIdentity{Device: 2049, Inode: 302}, claimed: true}},
 		// the number was freed and given to another image between the listing and this open
 		{name: "recycled to another image", device: fakeLoopDevice{backing: fileIdentity{Device: 2049, Inode: 302}}},
 		{name: "freed meanwhile", device: fakeLoopDevice{statusErr: errLoopDeviceFree}},
@@ -154,10 +170,11 @@ func TestDetachLoopIfBackedByDetachesOnlyTheVerifiedBackingFile(t *testing.T) {
 			}
 			t.Cleanup(func() { openLoopDevice = openLoopDeviceIoctl })
 
-			ok, err := detachLoopIfBackedBy("/dev/loop7", ours)
+			ok, mounted, err := detachLoopIfBackedBy("/dev/loop7", ours)
 
-			if (err != nil) != tt.wantError || detached != tt.wantDetached || ok != (tt.wantDetached && err == nil) {
-				t.Fatalf("got ok=%v err=%v detached=%v; want detached=%v error=%v", ok, err, detached, tt.wantDetached, tt.wantError)
+			if (err != nil) != tt.wantError || detached != tt.wantDetached || ok != (tt.wantDetached && err == nil) || mounted != tt.wantMounted {
+				t.Fatalf("got ok=%v mounted=%v err=%v detached=%v; want detached=%v mounted=%v error=%v",
+					ok, mounted, err, detached, tt.wantDetached, tt.wantMounted, tt.wantError)
 			}
 			if tt.openErr == nil && !closed {
 				t.Fatal("the loop device handle was not closed")
@@ -170,26 +187,26 @@ func TestDetachStrayLoopsDetachesOnlyTheUnmountedDevices(t *testing.T) {
 	tests := []struct {
 		name      string
 		losetup   string
-		findmnt   string
+		mounted   []string // held by the kernel for a mount, in whichever mount namespace
+		claimErr  error
 		detached  []string
+		inUse     bool
 		wantError bool
 	}{
 		{name: "no devices", losetup: "exit 0"},
-		{name: "stray device", losetup: "printf '/dev/loop7\\n'", findmnt: "exit 1", detached: []string{"/dev/loop7"}},
-		{name: "mounted device", losetup: "printf '/dev/loop7\\n'", findmnt: "printf '/mnt/v\\n'"},
+		{name: "stray device", losetup: "printf '/dev/loop7\\n'", detached: []string{"/dev/loop7"}},
+		{name: "mounted device", losetup: "printf '/dev/loop7\\n'", mounted: []string{"/dev/loop7"}, inUse: true},
 		{name: "one of two stray", losetup: "printf '/dev/loop7\\n/dev/loop8\\n'",
-			findmnt: "[ \"$4\" = /dev/loop7 ] && { printf '/mnt/v\\n'; exit 0; }; exit 1", detached: []string{"/dev/loop8"}},
+			mounted: []string{"/dev/loop7"}, detached: []string{"/dev/loop8"}, inUse: true},
 		{name: "losetup failed", losetup: "echo 'losetup: cannot open' >&2; exit 1", wantError: true},
-		{name: "findmnt failed", losetup: "printf '/dev/loop7\\n'", findmnt: "echo 'cannot read mount table' >&2; exit 1", wantError: true},
-		{name: "not a device", losetup: "printf 'junk\\n'", findmnt: "exit 1", wantError: true},
+		{name: "mount state unreadable", losetup: "printf '/dev/loop7\\n'", claimErr: errors.New("open failed"), wantError: true},
+		{name: "not a device", losetup: "printf 'junk\\n'", wantError: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			bin := t.TempDir()
-			for name, body := range map[string]string{"losetup": tt.losetup, "findmnt": tt.findmnt} {
-				if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+body+"\n"), 0700); err != nil {
-					t.Fatal(err)
-				}
+			if err := os.WriteFile(filepath.Join(bin, "losetup"), []byte("#!/bin/sh\n"+tt.losetup+"\n"), 0700); err != nil {
+				t.Fatal(err)
 			}
 			t.Setenv("PATH", bin)
 			dataFile := filepath.Join(t.TempDir(), "recovery-test")
@@ -202,15 +219,16 @@ func TestDetachStrayLoopsDetachesOnlyTheUnmountedDevices(t *testing.T) {
 			}
 			var detached []string
 			openLoopDevice = func(device string) (loopDevice, error) {
-				detached = append(detached, device)
-				return fakeLoopDevice{backing: backing, detached: new(bool), closed: new(bool)}, nil
+				mounted := strings.Contains(" "+strings.Join(tt.mounted, " ")+" ", " "+device+" ")
+				return fakeLoopDevice{backing: backing, claimed: mounted, claimErr: tt.claimErr,
+					detached: new(bool), closed: new(bool), onDetach: func() { detached = append(detached, device) }}, nil
 			}
 			t.Cleanup(func() { openLoopDevice = openLoopDeviceIoctl })
 
-			err = detachStrayLoops(context.New(), dataFile)
+			inUse, err := detachStrayLoops(context.New(), dataFile)
 
-			if (err != nil) != tt.wantError {
-				t.Fatalf("got err=%v; want error=%v", err, tt.wantError)
+			if (err != nil) != tt.wantError || inUse != tt.inUse {
+				t.Fatalf("got inUse=%v err=%v; want inUse=%v error=%v", inUse, err, tt.inUse, tt.wantError)
 			}
 			if strings.Join(detached, " ") != strings.Join(tt.detached, " ") {
 				t.Fatalf("detached %v; want %v", detached, tt.detached)

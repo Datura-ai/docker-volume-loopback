@@ -132,10 +132,6 @@ func isMountPoint(path string) (bool, error) {
 	return findmntHasEntry("--mountpoint", path)
 }
 
-func isLoopDeviceMounted(device string) (bool, error) {
-	return findmntHasEntry("--source", device)
-}
-
 // findmntHasEntry reports whether the kernel mount table has an entry for the selector (a mount
 // point or a source device); findmnt's exit 1 with nothing printed is "no such mount".
 func findmntHasEntry(selector string, value string) (bool, error) {
@@ -179,6 +175,8 @@ func fileIdentityOf(path string) (fileIdentity, error) {
 // one descriptor, so the loop number cannot be freed and given to another image in between.
 type loopDevice interface {
 	BackingFile() (fileIdentity, error)
+	// Claimed reports whether the kernel holds the device for a mount (in any mount namespace)
+	Claimed() (bool, error)
 	Detach() error
 	Close() error
 }
@@ -188,70 +186,74 @@ var errLoopDeviceFree = errors.New("the loop device has no backing file")
 // replaced in tests: there is no loop device to open on a developer machine
 var openLoopDevice = openLoopDeviceIoctl
 
-// detachLoopIfBackedBy detaches device only if it is still backed by the given file: `losetup -d`
-// trusts the device name, and between a listing and the detach autoclear can free the number and
-// another process attach its own image to it.
-func detachLoopIfBackedBy(device string, backing fileIdentity) (bool, error) {
+// detachLoopIfBackedBy detaches device only if it is still backed by the given file and the kernel
+// holds it for no mount: `losetup -d` trusts the device name, and between a listing and the detach
+// autoclear can free the number and another process attach its own image to it. mounted is true
+// when the device is ours and backs a mount, in this mount namespace or any other.
+func detachLoopIfBackedBy(device string, backing fileIdentity) (detached bool, mounted bool, err error) {
 	handle, err := openLoopDevice(device)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return false, nil
+			return false, false, nil
 		}
-		return false, errors.Wrapf(err, "cannot open the loop device '%s'", device)
+		return false, false, errors.Wrapf(err, "cannot open the loop device '%s'", device)
 	}
 	defer handle.Close()
 	attached, err := handle.BackingFile()
 	if err == errLoopDeviceFree {
-		return false, nil
+		return false, false, nil
 	}
 	if err != nil {
-		return false, errors.Wrapf(err, "cannot read the backing file of '%s'", device)
+		return false, false, errors.Wrapf(err, "cannot read the backing file of '%s'", device)
 	}
 	if attached != backing {
-		return false, nil
+		return false, false, nil
+	}
+	mounted, err = handle.Claimed()
+	if err != nil {
+		return false, false, errors.Wrapf(err, "cannot tell whether '%s' backs a mount", device)
+	}
+	if mounted {
+		return false, true, nil
 	}
 	if err := handle.Detach(); err != nil {
-		return false, errors.Wrapf(err, "cannot detach the stray loop device '%s'", device)
+		return false, false, errors.Wrapf(err, "cannot detach the stray loop device '%s'", device)
 	}
-	return true, nil
+	return true, false, nil
 }
 
 // detachStrayLoops detaches the loop devices of dataFilePath that back no mount: a plugin killed
 // between `losetup --find --show` and `mount` leaves one attached without autoclear, and nothing
 // else frees it (UnMount has no mount to `umount -d`, Delete removes the file only). Mounted
-// devices stay, whoever mounted them.
-func detachStrayLoops(ctx *context.Context, dataFilePath string) error {
+// devices stay, whoever mounted them and in whichever mount namespace; inUse reports them, and any
+// error means it could not be established that none is mounted.
+func detachStrayLoops(ctx *context.Context, dataFilePath string) (inUse bool, err error) {
 	backing, err := fileIdentityOf(dataFilePath)
 	if err != nil {
-		return errors.Wrapf(err, "cannot identify the data file '%s'", dataFilePath)
+		return false, errors.Wrapf(err, "cannot identify the data file '%s'", dataFilePath)
 	}
 	devices, err := runCommandStdout(ctx.Derived(), "losetup", "--noheadings", "--output", "NAME",
 		"--associated", dataFilePath)
 	if err != nil {
-		return errors.Wrapf(err, "cannot list the loop devices of '%s'", dataFilePath)
+		return false, errors.Wrapf(err, "cannot list the loop devices of '%s'", dataFilePath)
 	}
 	for _, device := range strings.Fields(devices) {
 		if !loopDevicePattern.MatchString(device) {
-			return errors.Errorf("losetup listed something that is not a loop device: %q", device)
+			return false, errors.Errorf("losetup listed something that is not a loop device: %q", device)
 		}
-		mounted, err := isLoopDeviceMounted(device)
+		detached, mounted, err := detachLoopIfBackedBy(device, backing)
 		if err != nil {
-			return err
+			return false, err
 		}
-		if mounted {
-			continue
-		}
-		detached, err := detachLoopIfBackedBy(device, backing)
-		if err != nil {
-			return err
-		}
+		inUse = inUse || mounted
 		ctx.
 			Level(context.Debug).
 			Field("loop-device", device).
 			Field("detached", detached).
-			Message("checked a loop device of the data file that backs no mount")
+			Field("mounted", mounted).
+			Message("checked a loop device of the data file")
 	}
-	return nil
+	return inUse, nil
 }
 
 // mountBelongsToDataFile reports whether the filesystem mounted at mountPoint sits on a loop

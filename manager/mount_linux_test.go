@@ -4,11 +4,13 @@
 package manager
 
 import (
+	"bufio"
 	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -319,5 +321,64 @@ func TestUnMountRefusesAForeignFilesystemAtTheMountPoint(t *testing.T) {
 	}
 	if mounted, mountErr := isMountPoint(filepath.Join(m.mountDir, recoveryVolumeName)); mountErr != nil || !mounted {
 		t.Fatalf("the foreign filesystem was un-mounted: mounted=%v, err=%v", mounted, mountErr)
+	}
+}
+
+func TestDeleteKeepsAVolumeWhoseMountSurvivesInAnotherMountNamespace(t *testing.T) {
+	for _, fs := range []string{"ext4", "xfs"} {
+		t.Run(fs, func(t *testing.T) {
+			m := recoveryManager(t, fs)
+			path := mountRecoveryVolume(t, m, "container-one")
+			writeRecoveryMarker(t, path)
+
+			// a process in its own mount namespace keeps a private copy of the volume's mount
+			holder := exec.Command("sh", "-c", "mount --make-rprivate / && echo ready && exec sleep 600")
+			holder.SysProcAttr = &syscall.SysProcAttr{Cloneflags: syscall.CLONE_NEWNS}
+			stdout, err := holder.StdoutPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := holder.Start(); err != nil {
+				t.Fatal(err)
+			}
+			stopHolder := func() {
+				_ = holder.Process.Kill()
+				_ = holder.Wait()
+			}
+			t.Cleanup(stopHolder)
+			if line, err := bufio.NewReader(stdout).ReadString('\n'); err != nil || line != "ready\n" {
+				t.Fatalf("the namespace holder did not start: %q, %v", line, err)
+			}
+			// the plugin's own namespace loses the mount, as a plugin disable drops it, and the lease stays
+			disconnectRecoveryVolume(t, path)
+
+			err = m.Delete(context.New(), recoveryVolumeName)
+
+			if err == nil || !strings.Contains(err.Error(), "still in use") {
+				t.Fatalf("Delete of a volume mounted in another namespace returned %v", err)
+			}
+			if _, statErr := os.Stat(filepath.Join(m.dataDir, recoveryVolumeName)); statErr != nil {
+				t.Fatalf("Delete removed the image of a mounted volume: %v", statErr)
+			}
+			if _, statErr := os.Stat(filepath.Join(m.stateDir, recoveryVolumeName, "container-one")); statErr != nil {
+				t.Fatalf("Delete dropped the lease of a mounted volume: %v", statErr)
+			}
+
+			stopHolder()
+			deadline := time.Now().Add(10 * time.Second)
+			for {
+				err = m.Delete(context.New(), recoveryVolumeName)
+				if err == nil || time.Now().After(deadline) {
+					break
+				}
+				time.Sleep(200 * time.Millisecond)
+			}
+			if err != nil {
+				t.Fatalf("Delete after the other namespace exited failed: %v", err)
+			}
+			if _, statErr := os.Stat(filepath.Join(m.dataDir, recoveryVolumeName)); !os.IsNotExist(statErr) {
+				t.Fatalf("Delete left the image: %v", statErr)
+			}
+		})
 	}
 }

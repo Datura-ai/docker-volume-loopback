@@ -739,7 +739,7 @@ func (m Manager) Mount(ctx *context.Context, name string, lease string) (result 
 			ctx.
 				Level(context.Trace).
 				Message("detaching loop devices of the data file that back no mount")
-			if strayErr := detachStrayLoops(ctx.Derived(), volume.DataFilePath); strayErr != nil {
+			if _, strayErr := detachStrayLoops(ctx.Derived(), volume.DataFilePath); strayErr != nil {
 				ctx.
 					Level(context.Warning).
 					Field("error", strayErr).
@@ -976,7 +976,7 @@ func (m Manager) UnMount(ctx *context.Context, name string, lease string) (err e
 				ctx.
 					Level(context.Trace).
 					Message("no kernel mount: detaching loop devices of the data file that back no mount")
-				err = detachStrayLoops(ctx.Derived(), volume.DataFilePath)
+				_, err = detachStrayLoops(ctx.Derived(), volume.DataFilePath)
 				if err != nil {
 					err = errors.Wrapf(err, "cannot detach the loop devices of '%s'", volume.DataFilePath)
 					return
@@ -1033,7 +1033,7 @@ func (m Manager) UnMount(ctx *context.Context, name string, lease string) (err e
 			ctx.
 				Level(context.Trace).
 				Message("detaching loop devices of the data file that back no mount")
-			if strayErr := detachStrayLoops(ctx.Derived(), volume.DataFilePath); strayErr != nil {
+			if _, strayErr := detachStrayLoops(ctx.Derived(), volume.DataFilePath); strayErr != nil {
 				ctx.
 					Level(context.Warning).
 					Field("error", strayErr).
@@ -1102,30 +1102,60 @@ func (m Manager) Delete(ctx *context.Context, name string) (err error) {
 			Level(context.Trace).
 			Message("checking if volume is still mounted")
 
-		var isMounted bool
-		isMounted, err = volume.IsMounted(ctx.Derived())
+		var hasLease bool
+		hasLease, err = volume.IsMounted(ctx.Derived())
 
 		if err != nil {
 			err = errors.Wrap(err, "cannot get volume mount status")
 			return
 		}
-		if isMounted {
-			// a held lease is the error: Wrap(nil) would return nil and report the delete as done
-			err = errors.Errorf("volume '%s' still in use", name)
-			return
-		}
-	}
-
-	// detach what a killed plugin left attached: an unlinked data file keeps its loop device alive,
-	// and no later call could find it by this path, so the image stays for Docker's retry
-	{
+		// the kernel decides, not findmnt here: a bind of the volume in another mount namespace
+		// keeps its loop device mounted with nothing to see in the plugin's own mount table, and a
+		// loop that backs no mount is what a killed plugin left (an unlinked data file keeps it
+		// alive, and no later call could find it by this path). Any doubt keeps the volume.
 		ctx.
 			Level(context.Trace).
 			Message("detaching loop devices of the data file that back no mount")
-		err = detachStrayLoops(ctx.Derived(), volume.DataFilePath)
+		var inUse bool
+		inUse, err = detachStrayLoops(ctx.Derived(), volume.DataFilePath)
 		if err != nil {
 			err = errors.Wrapf(err, "cannot detach the loop devices of '%s'", volume.DataFilePath)
 			return
+		}
+		if inUse {
+			err = errors.Errorf("volume '%s' still in use", name)
+			return
+		}
+
+		if hasLease {
+			// the kernel decides, not the lease: a plugin disable drops the propagated mount with no
+			// UnMount and Docker never retries an UnMount it gave up on, so a lease can outlive its mount
+			var isMounted bool
+			isMounted, err = isMountPoint(volume.MountPointPath)
+			if err != nil {
+				err = errors.Wrap(err, "cannot check volume mount status")
+				return
+			}
+			if isMounted {
+				// a held lease is the error: Wrap(nil) would return nil and report the delete as done
+				err = errors.Errorf("volume '%s' still in use", name)
+				return
+			}
+			ctx.
+				Level(context.Warning).
+				Field("state-dir", volume.StateDir).
+				Message("dropping leases no kernel mount backs")
+			// only an empty dir: files written into the bare mount point stay for an operator
+			if rmErr := os.Remove(volume.MountPointPath); rmErr != nil && !os.IsNotExist(rmErr) {
+				ctx.
+					Level(context.Warning).
+					Field("error", rmErr).
+					Message("cannot remove the mount point dir; deleting the volume anyway")
+			}
+			err = removeStateDir(ctx.Derived(), volume)
+			if err != nil {
+				return
+			}
 		}
 	}
 
