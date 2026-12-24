@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strings"
 	"syscall"
+	"time"
 )
 
 var (
@@ -712,11 +713,21 @@ func (m Manager) Mount(ctx *context.Context, name string, lease string) (result 
 
 			err = os.Mkdir(volume.MountPointPath, mountPointMode)
 			if os.IsExist(err) {
-				// Reuse only an empty directory left by an interrupted mount.
+				// An interrupted mount left the directory. Files written into it are not the volume's:
+				// they are moved aside, never deleted and never hidden under the mount.
 				var mountDirectoryEntries []os.FileInfo
 				mountDirectoryEntries, err = ioutil.ReadDir(volume.MountPointPath)
 				if err == nil && len(mountDirectoryEntries) != 0 {
-					err = errors.Errorf("mount point dir '%s' is not empty", volume.MountPointPath)
+					movedTo := fmt.Sprintf("%s.leftover-%d", volume.MountPointPath, time.Now().UnixNano())
+					err = os.Rename(volume.MountPointPath, movedTo)
+					if err == nil {
+						ctx.
+							Level(context.Warning).
+							Field("entries", len(mountDirectoryEntries)).
+							Field("moved-to", movedTo).
+							Message("the unmounted mount point held files; moved them aside")
+						err = os.Mkdir(volume.MountPointPath, mountPointMode)
+					}
 				}
 			}
 			if err != nil {

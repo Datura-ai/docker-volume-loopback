@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fixed
+
+- Mount no longer fails on a mount point directory that holds files after an unclean host stop: the
+  directory is renamed to `<volume>.leftover-<time>` next to it, with its files, and the volume mounts.
+
 ### Changed
 
 - The build targets the build host's architecture instead of always amd64, so `make plugin` on an
