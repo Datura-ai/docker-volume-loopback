@@ -181,6 +181,34 @@ func TestMountMovesLeftoverFilesAsideAndMountsTheVolume(t *testing.T) {
 	}
 }
 
+func TestMountLeavesAMountPointAloneThatHoldsAnotherMount(t *testing.T) {
+	m := recoveryManager(t, "ext4")
+	path := mountRecoveryVolume(t, m, "container-one")
+	disconnectRecoveryVolume(t, path)
+	foreign, nested := t.TempDir(), filepath.Join(path, "nested")
+	if err := os.WriteFile(filepath.Join(foreign, "keep"), []byte("do not remove"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(nested, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mount(foreign, nested, "", syscall.MS_BIND, ""); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { syscall.Unmount(nested, 0) })
+
+	if _, err := m.Mount(context.New(), recoveryVolumeName, "container-one"); err == nil {
+		t.Fatal("the mount point was taken although something is mounted in it")
+	}
+
+	if _, err := os.Stat(filepath.Join(nested, "keep")); err != nil {
+		t.Fatalf("the file of the other mount is gone: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(m.dataDir, ".leftover")); !os.IsNotExist(err) {
+		t.Fatalf("something was copied: %v", err)
+	}
+}
+
 func TestUnmountAfterRepeatedMountPreservesOtherLease(t *testing.T) {
 	m := recoveryManager(t, "xfs")
 	path := mountRecoveryVolume(t, m, "container-one")

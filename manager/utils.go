@@ -3,8 +3,10 @@ package manager
 import (
 	"github.com/ashald/docker-volume-loopback/context"
 	"github.com/pkg/errors"
+	"io/ioutil"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"syscall"
@@ -151,6 +153,51 @@ func findmntHasEntry(selector string, value string) (bool, error) {
 		}
 	}
 	return false, errors.Wrapf(err, "cannot check kernel mount state for '%s': %s", value, detail)
+}
+
+// refuseNestedMounts fails when something is mounted beneath dir: a recursive delete would go into it.
+func refuseNestedMounts(dir string) error {
+	dir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return err
+	}
+	mountInfo, err := ioutil.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		return err
+	}
+	unescape := strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`)
+	for _, line := range strings.Split(string(mountInfo), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) > 4 && strings.HasPrefix(unescape.Replace(fields[4]), dir+"/") {
+			return errors.Errorf("'%s' holds another mount: '%s'", dir, fields[4])
+		}
+	}
+	return nil
+}
+
+// syncTree puts the files and dirs of tree, and then the dirs above it, on disk. fsync, unlike sync,
+// reports a write that failed after cp was done.
+func syncTree(tree string, above ...string) error {
+	sync := func(path string) error {
+		file, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer file.Close()
+		return file.Sync()
+	}
+	err := filepath.Walk(tree, func(path string, info os.FileInfo, err error) error {
+		if err != nil || !(info.IsDir() || info.Mode().IsRegular()) {
+			return err
+		}
+		return sync(path)
+	})
+	for _, dir := range above {
+		if err == nil {
+			err = sync(dir)
+		}
+	}
+	return err
 }
 
 // fileIdentity is what the kernel records for a loop device's backing file: its filesystem and inode.

@@ -108,6 +108,15 @@ func TestDeleteKeepsTheImageUntilItsLoopDeviceIsDetached(t *testing.T) {
 }
 
 func TestMoveLeftoverFilesKeepsTheSourceWhenTheCopyFails(t *testing.T) {
+	for name, cp := range map[string]string{
+		"half a copy, as on a full disk":      "/bin/mkdir \"$3\"\nexit 1",
+		"a success that left nothing on disk": "exit 0",
+	} {
+		t.Run(name, func(t *testing.T) { keepsTheSourceWhenTheCopyFails(t, cp) })
+	}
+}
+
+func keepsTheSourceWhenTheCopyFails(t *testing.T, cp string) {
 	root := t.TempDir()
 	m := Manager{dataDir: filepath.Join(root, "data")}
 	source := filepath.Join(root, "source")
@@ -117,8 +126,7 @@ func TestMoveLeftoverFilesKeepsTheSourceWhenTheCopyFails(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(source, "keep"), nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	// a cp that writes half a copy and fails, as on a full disk
-	if err := os.WriteFile(filepath.Join(root, "cp"), []byte("#!/bin/sh\n/bin/mkdir \"$3\"\nexit 1\n"), 0700); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "cp"), []byte("#!/bin/sh\n"+cp+"\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", root)

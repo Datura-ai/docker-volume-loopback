@@ -149,19 +149,28 @@ func New(ctx *context.Context, cfg Config) (manager Manager, err error) {
 // start with a dot. That is another filesystem, so it copies, and the source goes only after the copy is
 // on disk.
 func (m Manager) moveLeftoverFiles(ctx *context.Context, name, source string) (movedTo string, err error) {
+	if err = refuseNestedMounts(source); err != nil {
+		return
+	}
 	parent := filepath.Join(m.dataDir, ".leftover", name)
 	if err = os.MkdirAll(parent, 0700); err != nil {
 		return
 	}
 	movedTo = filepath.Join(parent, fmt.Sprint(time.Now().UnixNano()))
 	output, err := runCommand(ctx, "cp", "-a", source, movedTo)
+	if err == nil {
+		err = syncTree(movedTo, parent, filepath.Dir(parent), m.dataDir)
+	}
+	if err == nil {
+		// again: the copy can take minutes
+		err = refuseNestedMounts(source)
+	}
 	if err != nil {
 		// a retry copies again: half a copy must not fill the disk
 		_ = os.RemoveAll(movedTo)
 		err = errors.Wrapf(err, "cannot copy the files of '%s' to '%s': %s", source, movedTo, output)
 		return
 	}
-	syscall.Sync()
 	err = os.RemoveAll(source)
 	return
 }
