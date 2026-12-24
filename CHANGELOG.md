@@ -5,7 +5,10 @@
 ### Fixed
 
 - Mount no longer fails on a mount point directory that holds files after an unclean host stop: the
-  directory is renamed to `<volume>.leftover-<time>` next to it, with its files, and the volume mounts.
+  files are moved to `<data dir>/.leftover/<volume>/<time>`, which outlives the plugin, and the volume
+  mounts.
+- UnMount without a kernel mount moves such files the same way and releases the lease, instead of
+  failing.
 
 ### Changed
 

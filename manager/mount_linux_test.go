@@ -164,12 +164,15 @@ func TestMountMovesLeftoverFilesAsideAndMountsTheVolume(t *testing.T) {
 			if _, err := os.Stat(filepath.Join(path, "keep")); !os.IsNotExist(err) {
 				t.Fatalf("the leftover file got into the volume: %v", err)
 			}
-			kept, err := filepath.Glob(filepath.Join(m.mountDir, recoveryVolumeName+".leftover-*", "keep"))
+			kept, err := filepath.Glob(filepath.Join(m.dataDir, ".leftover", recoveryVolumeName, "*", "keep"))
 			if err != nil || len(kept) != 1 {
 				t.Fatalf("the leftover file was not kept once: %v, %v", kept, err)
 			}
 			if data, err := os.ReadFile(kept[0]); err != nil || string(data) != "do not remove" {
 				t.Fatalf("the leftover file changed: %q, %v", data, err)
+			}
+			if volumes, err := m.List(context.New()); err != nil || len(volumes) != 1 {
+				t.Fatalf("the leftover folder is listed as a volume: %v, %v", volumes, err)
 			}
 			if _, err := os.Stat(filepath.Join(m.stateDir, recoveryVolumeName, "container-one")); err != nil {
 				t.Fatalf("existing lease was removed: %v", err)

@@ -144,6 +144,28 @@ func New(ctx *context.Context, cfg Config) (manager Manager, err error) {
 	return
 }
 
+// moveLeftoverFiles moves a mount-point dir to <data dir>/.leftover/<volume>/<time>: Docker deletes the
+// plugin's own storage, where the mount points are, when the plugin is removed. A volume name cannot
+// start with a dot. That is another filesystem, so it copies, and the source goes only after the copy is
+// on disk.
+func (m Manager) moveLeftoverFiles(ctx *context.Context, name, source string) (movedTo string, err error) {
+	parent := filepath.Join(m.dataDir, ".leftover", name)
+	if err = os.MkdirAll(parent, 0700); err != nil {
+		return
+	}
+	movedTo = filepath.Join(parent, fmt.Sprint(time.Now().UnixNano()))
+	output, err := runCommand(ctx, "cp", "-a", source, movedTo)
+	if err != nil {
+		// a retry copies again: half a copy must not fill the disk
+		_ = os.RemoveAll(movedTo)
+		err = errors.Wrapf(err, "cannot copy the files of '%s' to '%s': %s", source, movedTo, output)
+		return
+	}
+	syscall.Sync()
+	err = os.RemoveAll(source)
+	return
+}
+
 func (m Manager) List(ctx *context.Context) (volumes []string, err error) {
 	// tracing
 	ctx = ctx.
@@ -714,12 +736,12 @@ func (m Manager) Mount(ctx *context.Context, name string, lease string) (result 
 			err = os.Mkdir(volume.MountPointPath, mountPointMode)
 			if os.IsExist(err) {
 				// An interrupted mount left the directory. Files written into it are not the volume's:
-				// they are moved aside, never deleted and never hidden under the mount.
+				// they are kept in the data dir, never deleted and never hidden under the mount.
 				var mountDirectoryEntries []os.FileInfo
 				mountDirectoryEntries, err = ioutil.ReadDir(volume.MountPointPath)
 				if err == nil && len(mountDirectoryEntries) != 0 {
-					movedTo := fmt.Sprintf("%s.leftover-%d", volume.MountPointPath, time.Now().UnixNano())
-					err = os.Rename(volume.MountPointPath, movedTo)
+					var movedTo string
+					movedTo, err = m.moveLeftoverFiles(ctx.Derived(), name, volume.MountPointPath)
 					if err == nil {
 						ctx.
 							Level(context.Warning).
@@ -993,6 +1015,9 @@ func (m Manager) UnMount(ctx *context.Context, name string, lease string) (err e
 					return
 				}
 				err = os.Remove(volume.MountPointPath)
+				if os.IsExist(err) { // not empty
+					_, err = m.moveLeftoverFiles(ctx.Derived(), name, volume.MountPointPath)
+				}
 				if err != nil && !os.IsNotExist(err) {
 					err = errors.Wrapf(err, "cannot remove mount point dir '%s'", volume.MountPointPath)
 					return
