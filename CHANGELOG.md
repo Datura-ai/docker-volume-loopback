@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Fixed
+
+- Mount no longer fails on a mount point directory that holds files after an unclean host stop: it
+  mounts the volume over them and logs a warning with their number. UnMount leaves such files where
+  they are and releases the lease. To clear them, un-mount the volume, then empty its folder in
+  `<docker root>/plugins/<plugin id>/propagated-mount/`; removing the plugin removes them too.
+
 ### Changed
 
 - The build targets the build host's architecture instead of always amd64, so `make plugin` on an

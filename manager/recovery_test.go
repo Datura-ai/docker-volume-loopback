@@ -144,11 +144,14 @@ func TestUnMountKeepsAnUnmountedMountDirThatHoldsFiles(t *testing.T) {
 
 	err := state.manager.UnMount(context.New(), interruptedVolumeName, "container-one")
 
-	if err == nil {
-		t.Fatal("UnMount removed a mount-point dir that holds files")
+	if err != nil {
+		t.Fatalf("files in the mount-point dir kept the volume in use: %v", err)
 	}
 	if _, statErr := os.Stat(filepath.Join(mountPoint, "not-ours")); statErr != nil {
 		t.Fatalf("the foreign file is gone: %v", statErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(state.manager.stateDir, interruptedVolumeName)); !os.IsNotExist(statErr) {
+		t.Fatalf("the lease was left: %v", statErr)
 	}
 	if state.detaches != 1 {
 		t.Fatalf("the orphan loop was not detached first (detaches=%d)", state.detaches)
