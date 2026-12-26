@@ -107,42 +107,6 @@ func TestDeleteKeepsTheImageUntilItsLoopDeviceIsDetached(t *testing.T) {
 	}
 }
 
-func TestMoveLeftoverFilesKeepsTheSourceWhenTheCopyFails(t *testing.T) {
-	for name, cp := range map[string]string{
-		"half a copy, as on a full disk":      "/bin/mkdir \"$3\"\nexit 1",
-		"a success that left nothing on disk": "exit 0",
-	} {
-		t.Run(name, func(t *testing.T) { keepsTheSourceWhenTheCopyFails(t, cp) })
-	}
-}
-
-func keepsTheSourceWhenTheCopyFails(t *testing.T, cp string) {
-	root := t.TempDir()
-	m := Manager{dataDir: filepath.Join(root, "data")}
-	source := filepath.Join(root, "source")
-	if err := os.Mkdir(source, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(source, "keep"), nil, 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(root, "cp"), []byte("#!/bin/sh\n"+cp+"\n"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", root)
-
-	if _, err := m.moveLeftoverFiles(context.New(), interruptedVolumeName, source); err == nil {
-		t.Fatal("a failed copy was reported as a success")
-	}
-
-	if _, err := os.Stat(filepath.Join(source, "keep")); err != nil {
-		t.Fatalf("the source is gone after a failed copy: %v", err)
-	}
-	if copies, _ := filepath.Glob(filepath.Join(m.dataDir, ".leftover", interruptedVolumeName, "*")); len(copies) != 0 {
-		t.Fatalf("half a copy was left: %v", copies)
-	}
-}
-
 func TestUnMountReclaimsAnInterruptedAttachAndRetriesAsANoOp(t *testing.T) {
 	state := newInterruptedAttach(t, "container-one")
 	mountPoint := filepath.Join(state.manager.mountDir, interruptedVolumeName)
@@ -170,12 +134,9 @@ func TestUnMountReclaimsAnInterruptedAttachAndRetriesAsANoOp(t *testing.T) {
 	}
 }
 
-func TestUnMountKeepsTheFilesOfAnUnmountedMountDir(t *testing.T) {
-	// files in a dir that is not a kernel mount are not this volume's: they are kept
+func TestUnMountKeepsAnUnmountedMountDirThatHoldsFiles(t *testing.T) {
+	// never RemoveAll on a dir that is not a kernel mount: files there are not this volume's
 	state := newInterruptedAttach(t, "container-one")
-	if err := os.Symlink("/bin/cp", filepath.Join(filepath.Dir(state.manager.dataDir), "cp")); err != nil {
-		t.Fatal(err)
-	}
 	mountPoint := filepath.Join(state.manager.mountDir, interruptedVolumeName)
 	if err := os.WriteFile(filepath.Join(mountPoint, "not-ours"), []byte("keep"), 0600); err != nil {
 		t.Fatal(err)
@@ -186,9 +147,8 @@ func TestUnMountKeepsTheFilesOfAnUnmountedMountDir(t *testing.T) {
 	if err != nil {
 		t.Fatalf("files in the mount-point dir kept the volume in use: %v", err)
 	}
-	kept, _ := filepath.Glob(filepath.Join(state.manager.dataDir, ".leftover", interruptedVolumeName, "*", "not-ours"))
-	if len(kept) != 1 {
-		t.Fatalf("the foreign file was not kept once: %v", kept)
+	if _, statErr := os.Stat(filepath.Join(mountPoint, "not-ours")); statErr != nil {
+		t.Fatalf("the foreign file is gone: %v", statErr)
 	}
 	if _, statErr := os.Stat(filepath.Join(state.manager.stateDir, interruptedVolumeName)); !os.IsNotExist(statErr) {
 		t.Fatalf("the lease was left: %v", statErr)

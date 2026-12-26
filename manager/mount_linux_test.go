@@ -147,7 +147,7 @@ func TestMountRecoversLostMountWithSurvivingLease(t *testing.T) {
 	}
 }
 
-func TestMountMovesLeftoverFilesAsideAndMountsTheVolume(t *testing.T) {
+func TestMountCoversLeftoverFilesAndUnMountLeavesThem(t *testing.T) {
 	for _, lease := range []string{"container-one", "container-two"} {
 		t.Run(lease, func(t *testing.T) {
 			m := recoveryManager(t, "ext4")
@@ -158,54 +158,61 @@ func TestMountMovesLeftoverFilesAsideAndMountsTheVolume(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			path = mountRecoveryVolume(t, m, lease)
+			// twice: the files UnMount leaves do not stop the next Mount either
+			for round := 1; round <= 2; round++ {
+				mountRecoveryVolume(t, m, lease)
 
-			assertRecoveryMarker(t, path)
-			if _, err := os.Stat(filepath.Join(path, "keep")); !os.IsNotExist(err) {
-				t.Fatalf("the leftover file got into the volume: %v", err)
-			}
-			kept, err := filepath.Glob(filepath.Join(m.dataDir, ".leftover", recoveryVolumeName, "*", "keep"))
-			if err != nil || len(kept) != 1 {
-				t.Fatalf("the leftover file was not kept once: %v, %v", kept, err)
-			}
-			if data, err := os.ReadFile(kept[0]); err != nil || string(data) != "do not remove" {
-				t.Fatalf("the leftover file changed: %q, %v", data, err)
-			}
-			if volumes, err := m.List(context.New()); err != nil || len(volumes) != 1 {
-				t.Fatalf("the leftover folder is listed as a volume: %v, %v", volumes, err)
-			}
-			if _, err := os.Stat(filepath.Join(m.stateDir, recoveryVolumeName, "container-one")); err != nil {
-				t.Fatalf("existing lease was removed: %v", err)
+				assertRecoveryMarker(t, path)
+				if _, err := os.Stat(filepath.Join(path, "keep")); !os.IsNotExist(err) {
+					t.Fatalf("round %d: the leftover file is in the volume: %v", round, err)
+				}
+				for _, held := range []string{"container-one", "container-two"} {
+					if err := m.UnMount(context.New(), recoveryVolumeName, held); err != nil {
+						t.Fatalf("round %d: %v", round, err)
+					}
+				}
+				if mounted, err := isMountPoint(path); err != nil || mounted {
+					t.Fatalf("round %d: still mounted: %v, %v", round, mounted, err)
+				}
+				if data, err := os.ReadFile(filepath.Join(path, "keep")); err != nil || string(data) != "do not remove" {
+					t.Fatalf("round %d: the leftover file changed: %q, %v", round, data, err)
+				}
 			}
 		})
 	}
 }
 
-func TestMountLeavesAMountPointAloneThatHoldsAnotherMount(t *testing.T) {
-	m := recoveryManager(t, "ext4")
-	path := mountRecoveryVolume(t, m, "container-one")
-	disconnectRecoveryVolume(t, path)
-	foreign, nested := t.TempDir(), filepath.Join(path, "nested")
-	if err := os.WriteFile(filepath.Join(foreign, "keep"), []byte("do not remove"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Mkdir(nested, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := syscall.Mount(foreign, nested, "", syscall.MS_BIND, ""); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { syscall.Unmount(nested, 0) })
+func TestMountFailurePreservesExistingLeaseAndMountPoint(t *testing.T) {
+	for _, lease := range []string{"container-one", "container-two"} {
+		t.Run(lease, func(t *testing.T) {
+			m := recoveryManager(t, "ext4")
+			path := mountRecoveryVolume(t, m, "container-one")
+			writeRecoveryMarker(t, path)
+			disconnectRecoveryVolume(t, path)
+			// nothing can be mounted on a file
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte("do not remove"), 0600); err != nil {
+				t.Fatal(err)
+			}
 
-	if _, err := m.Mount(context.New(), recoveryVolumeName, "container-one"); err == nil {
-		t.Fatal("the mount point was taken although something is mounted in it")
-	}
+			result, err := m.Mount(context.New(), recoveryVolumeName, lease)
 
-	if _, err := os.Stat(filepath.Join(nested, "keep")); err != nil {
-		t.Fatalf("the file of the other mount is gone: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(m.dataDir, ".leftover")); !os.IsNotExist(err) {
-		t.Fatalf("something was copied: %v", err)
+			if err == nil || result != "" {
+				t.Fatalf("expected an explicit failure, got path %q and error %v", result, err)
+			}
+			if _, err := os.Stat(filepath.Join(m.stateDir, recoveryVolumeName, "container-one")); err != nil {
+				t.Fatalf("existing lease was removed: %v", err)
+			}
+			if data, err := os.ReadFile(path); err != nil || string(data) != "do not remove" {
+				t.Fatalf("the file at the mount point changed: %q, %v", data, err)
+			}
+			leases, err := os.ReadDir(filepath.Join(m.stateDir, recoveryVolumeName))
+			if err != nil || len(leases) != 1 || leases[0].Name() != "container-one" {
+				t.Fatalf("failed Mount changed the original leases: %v, %v", leases, err)
+			}
+		})
 	}
 }
 

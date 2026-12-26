@@ -4,11 +4,10 @@
 
 ### Fixed
 
-- Mount no longer fails on a mount point directory that holds files after an unclean host stop: the
-  files are moved to `<data dir>/.leftover/<volume>/<time>`, which outlives the plugin, and the volume
-  mounts.
-- UnMount without a kernel mount moves such files the same way and releases the lease, instead of
-  failing.
+- Mount no longer fails on a mount point directory that holds files after an unclean host stop: it
+  mounts the volume over them and logs a warning with their number. UnMount leaves such files where
+  they are and releases the lease. To clear them, un-mount the volume, then empty its folder in
+  `<docker root>/plugins/<plugin id>/propagated-mount/`; removing the plugin removes them too.
 
 ### Changed
 
